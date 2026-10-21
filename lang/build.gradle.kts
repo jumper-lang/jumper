@@ -9,7 +9,7 @@ plugins {
 }
 
 group = "me.padej"
-version = "0.11.2"
+version = "0.12.0"
 
 // Output encoding of the processes Gradle forks.
 //
