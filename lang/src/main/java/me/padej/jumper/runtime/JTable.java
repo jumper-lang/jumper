@@ -204,6 +204,69 @@ public class JTable {
         return get(key) != null;
     }
 
+    // ---------------------------------------------------------------- typed reads, for configs and host code
+    //
+    // `cfg.getInt("port", 25565)` instead of `cfg.has("port") ? (Integer) cfg.get("port") : 25565`. A missing
+    // key gives the default; a value of another type is an error naming the key, not a ClassCastException
+    // somewhere later. Numbers widen as in Java (an int reads as a long or a double), never narrow.
+
+    public int getInt(Object key, int def) {
+        Object v = get(key);
+        if (v == null) return def;
+        if (v instanceof Integer i) return i;
+        throw wrongType(key, "an int", v);
+    }
+
+    public long getLong(Object key, long def) {
+        Object v = get(key);
+        if (v == null) return def;
+        if (v instanceof Long l) return l;
+        if (v instanceof Integer i) return i;
+        throw wrongType(key, "a long", v);
+    }
+
+    public double getDouble(Object key, double def) {
+        Object v = get(key);
+        if (v == null) return def;
+        if (v instanceof Double d) return d;
+        if (v instanceof Integer || v instanceof Long) return ((Number) v).doubleValue();
+        throw wrongType(key, "a double", v);
+    }
+
+    public boolean getBoolean(Object key, boolean def) {
+        Object v = get(key);
+        if (v == null) return def;
+        if (v instanceof Boolean b) return b;
+        throw wrongType(key, "a boolean", v);
+    }
+
+    public String getString(Object key, String def) {
+        Object v = get(key);
+        if (v == null) return def;
+        if (v instanceof String s) return s;
+        throw wrongType(key, "a String", v);
+    }
+
+    /** The table under the key, or null when there is none. */
+    public JTable getTable(Object key) {
+        Object v = get(key);
+        if (v == null || v instanceof JTable) return (JTable) v;
+        throw wrongType(key, "a table", v);
+    }
+
+    /** The array under the key (a {@code List}), or null when there is none. */
+    public JArray getArray(Object key) {
+        Object v = get(key);
+        if (v == null || v instanceof JArray) return (JArray) v;
+        throw wrongType(key, "an array", v);
+    }
+
+    private static JmpError wrongType(Object key, String expected, Object got) {
+        String g = got instanceof String s ? "the String \"" + s + "\"" : got instanceof JTable ? "a table"
+                : got instanceof JArray ? "an array" : "the " + Ops.typeName(got) + " " + Ops.str(got);
+        return new JmpError("'" + key + "' is " + g + ", not " + expected);
+    }
+
     public int size() {
         LinkedHashMap<Object, Object> d = dict();
         return d != null ? d.size() : shape.size();
