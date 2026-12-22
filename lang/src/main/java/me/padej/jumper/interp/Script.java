@@ -41,7 +41,7 @@ public final class Script {
         Frame f = fn.lastFrame;
         if (info == null || f == null) return null;
         VarType t = VarType.values()[info[2]];
-        return info[1] == 1 ? t.fromBits(f.p[info[0]]) : f.slots[info[0]];
+        return info[1] == 1 ? t.fromBits(f.p[info[0]]) : f.read(info[0]);
     }
 
     public void set(String name, Object value) {

@@ -47,4 +47,34 @@ arr.push(2);
 assert(arr.size() == 2 && arr.indexOf(2) == 1);
 // error: no such method
 dyn ok = true;
+// A folded call must keep the actual numeric type and run once per iteration.
+dyn mixedRemainders() {
+    int calls = 0;
+    dyn ops = [{ f: x -> x + 1 }, { f: x -> { calls++; return x + 0.5; } },
+               { f: x -> x + 7L }];
+    dyn sum = 0L;
+    for (int i = 0; i < 6; i++) {
+        sum += ops[i % 3].f(i) % 5;
+    }
+    assert(calls == 2);
+    return sum;
+}
+assert(mixedRemainders() == 17.0);
+
+// Escaping closures share one slot across reads, overwrites and changes of type.
+dyn sumClosures() {
+    dyn acc = 0L;
+    return { add: x -> { acc += x; }, read: () -> acc, reset: x -> { acc = x; } };
+}
+dyn sums = sumClosures();
+sums.add(1000);
+sums.add(20L);
+dyn snapshot = sums.read();
+sums.add(3);
+sums.add(0.5);
+assert(snapshot == 1020L && sums.read() == 1023.5);
+sums.reset(4L);
+sums.add(2);
+sums.add("!");
+assert(sums.read() == "6!");
 println("11_indy OK");

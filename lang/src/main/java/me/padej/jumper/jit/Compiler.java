@@ -84,6 +84,7 @@ public final class Compiler {
     /** Which DYN slots are kept unboxed (see Unbox); null until genBody. */
     private Unbox unbox;
     private int[] primLocal;   // p index -> JVM local (-1 = in the Frame)
+    private int foldScratch;
     private int[] dualPrim;    // dual slot -> JVM local of its primitive half (-1 = not dual)
     private int[] dualFlag;    // dual slot -> JVM local of the "primitive half is live" flag
     private final Deque<Label[]> loops = new ArrayDeque<>(); // [continueLabel, breakLabel]
@@ -300,6 +301,7 @@ public final class Compiler {
 
     private void genBody(boolean spec) {
         inSpec = spec;
+        foldScratch = -1;
         curReturn = spec ? fn.specReturn : fn.returnType;
         boolean[] sp = spec ? fn.specInt : null;
         freeInt.clear(); freeLong.clear(); freeDouble.clear(); freeObj.clear();
@@ -1045,9 +1047,45 @@ public final class Compiler {
         if (rt.isNumeric() || rt == VarType.BOOLEAN) return false;   // statically typed: the ordinary paths handle it
         if (writesSlot(b.right, slot, 0)) return false;
         int v = temp(VarType.DYN);
-        expr(b.right, VarType.DYN);
-        c.astore(v);
         Label generic = c.label(), end = c.label();
+        // Indexed receivers often alternate targets. For a stable local receiver C2
+        // already eliminates the boxes and the extra fallback check costs more.
+        if (FOLD_CALL && k == VarType.LONG && opName.equals("add")
+                && b.right instanceof Binary mod && mod.op == TokenType.PERCENT
+                && mod.left instanceof MethodCall call && call.obj instanceof Index
+                && foldCall(mod, VarType.LONG, true)) {
+            // The method must run exactly once, including when its result changes type.
+            int result = temp(VarType.LONG);
+            Label spilled = c.label(), boxed = c.label(), join = c.label();
+            c.lstore(result);
+            c.lload(result);
+            c.lconst(Indy.SPILLED);
+            c.lcmp();
+            c.ifeq(spilled);
+            c.iload(dualFlag[slot]);
+            c.ifeq(boxed);
+            c.lload(dualPrim[slot]);
+            c.lload(result);
+            c.ladd();
+            c.lstore(dualPrim[slot]);
+            c.goTo(end);
+            c.mark(boxed);
+            c.lload(result);
+            c.l2i();
+            box(c, VarType.INT);
+            c.goTo(join);
+            c.mark(spilled);
+            c.aload(foldScratch);
+            c.iconst(0);
+            c.aaload();
+            c.aload(foldScratch);
+            c.iconst(0);
+            c.aconstNull();
+            c.aastore();
+            c.mark(join);
+            release(VarType.LONG, result);
+        } else expr(b.right, VarType.DYN);
+        c.astore(v);
         c.iload(dualFlag[slot]);
         c.ifeq(generic);
         String[] boxes = switch (k) {
@@ -1650,9 +1688,8 @@ public final class Compiler {
         if (local >= 0) c.aload(local);
         else {
             frameRef(depth);
-            c.getfield(FRAME, "slots", "[" + OBJ_D);
             c.iconst(slot);
-            c.aaload();
+            c.invokevirtual(FRAME, "read", "(I)" + OBJ_D);
         }
     }
 
@@ -2515,6 +2552,14 @@ public final class Compiler {
         // does not do, so for them obj and key are cached in temps.
         Expr target = ca.target;
         if (discard && specCompound(ca)) return;
+        if (DUAL_ACC && discard && ca.op == TokenType.PLUSEQ && target instanceof Upvalue u
+                && u.type == VarType.DYN && ca.value instanceof Local) {
+            frameRef(u.depth);
+            c.iconst(u.slot);
+            expr(ca.value, VarType.DYN);
+            c.invokevirtual(FRAME, "addCaptured", "(I" + OBJ_D + ")V");
+            return;
+        }
 
         // Unboxed local: `energy += ...` without the round trip "box the result, unbox it back".
         // Without this branch unboxing an accumulator slot makes the code slower, not faster:
@@ -3032,6 +3077,10 @@ public final class Compiler {
      * applies exactly those operations, and for an int-returning target their int version.
      */
     private boolean foldCall(Expr e, VarType want) {
+        return foldCall(e, want, false);
+    }
+
+    private boolean foldCall(Expr e, VarType want, boolean dynamicMod) {
         if (want != VarType.INT && want != VarType.LONG && want != VarType.DOUBLE) return false;
         MethodCall mc;
         int op = Indy.FOLD_NONE, k = 0;
@@ -3058,6 +3107,19 @@ public final class Compiler {
                 expr(a, VarType.DYN);
                 d.append(OBJ_D);
             }
+        }
+        if (dynamicMod) {
+            if (foldScratch < 0) foldScratch = c.declareLocal("[" + OBJ_D);
+            Label ready = c.label();
+            c.aload(foldScratch);
+            c.ifnonnull(ready);
+            c.iconst(1);
+            c.anewarray(OBJ);
+            c.astore(foldScratch);
+            c.mark(ready);
+            c.aload(foldScratch);
+            d.append('[').append(OBJ_D);
+            op = Indy.FOLD_DYNAMIC_MOD;
         }
         d.append(')').append(desc(want));
         c.invokedynamic(cb.bootstrap(Jit.PKG + "Indy", "bootstrapFold",

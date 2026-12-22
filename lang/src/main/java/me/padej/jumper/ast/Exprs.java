@@ -38,7 +38,7 @@ public final class Exprs {
 
         @Override
         public Object eval(Frame f) {
-            return f.slots[slot];
+            return f.read(slot);
         }
     }
 
@@ -54,7 +54,7 @@ public final class Exprs {
 
         @Override
         public Object eval(Frame f) {
-            return f.up(depth).slots[slot];
+            return f.up(depth).read(slot);
         }
     }
 
@@ -119,7 +119,7 @@ public final class Exprs {
         @Override
         public Object eval(Frame f) {
             Object[] s = f.slots;
-            Object old = s[slot];
+            Object old = f.read(slot);
             Object nv;
             if (old instanceof Integer i) nv = i + delta;
             else nv = Ops.add(old, delta);
@@ -262,12 +262,12 @@ public final class Exprs {
         public Object eval(Frame f) {
             Object cur, result;
             if (target instanceof Local l) {
-                cur = f.slots[l.slot];
+                cur = f.read(l.slot);
                 result = Binary.apply(op, cur, value.eval(f));
                 f.slots[l.slot] = result;
             } else if (target instanceof Upvalue u) {
                 Frame uf = f.up(u.depth);
-                result = Binary.apply(op, uf.slots[u.slot], value.eval(f));
+                result = Binary.apply(op, uf.read(u.slot), value.eval(f));
                 uf.slots[u.slot] = result;
             } else if (target instanceof GlobalGet g) {
                 result = Binary.apply(op, g.vars.get(g.name), value.eval(f));
@@ -365,7 +365,7 @@ public final class Exprs {
 
         @Override
         public Object eval(Frame f) {
-            Object v = f.slots[slot];
+            Object v = f.read(slot);
             if (v instanceof Integer i) return i + c;
             return Ops.add(v, c);
         }

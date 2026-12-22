@@ -94,10 +94,17 @@ public final class Indy {
      * exactly those two calls. Nothing is assumed, so nothing has to be undone.
      */
     private final int foldOp, foldK;
+    private final boolean spill;
     private final MethodHandle intFold, genericFold;
 
     private Indy(String name, MethodType type, int foldOp, int foldK) {
         this.name = name;
+        this.site = new MutableCallSite(type);
+        spill = foldOp == FOLD_DYNAMIC_MOD;
+        if (spill) {
+            type = type.dropParameterTypes(type.parameterCount() - 1, type.parameterCount());
+            foldOp = FOLD_MOD;
+        }
         this.type = type;
         this.foldOp = foldOp;
         this.foldK = foldK;
@@ -109,13 +116,12 @@ public final class Indy {
             MethodHandle g = foldOp == FOLD_NONE ? MethodHandles.identity(Object.class)
                     : MethodHandles.insertArguments(OBJ_OPS[foldOp], 1, foldK);
             MethodHandle unbox = want == int.class ? ARG_INT_RET : want == long.class ? ARG_LONG_RET : ARG_DOUBLE_RET;
-            this.genericFold = MethodHandles.filterReturnValue(g, unbox);
+            this.genericFold = spill ? g : MethodHandles.filterReturnValue(g, unbox);
         } else {
             this.intFold = null;
             this.genericFold = null;
         }
         this.fieldCache = new FieldCache(name);
-        this.site = new MutableCallSite(type);
         this.slowPath = fit(FALLBACK.bindTo(this).asCollector(Object[].class, type.parameterCount() - 1));
         site.setTarget(slowPath);
     }
@@ -130,10 +136,22 @@ public final class Indy {
     }
 
     static final int FOLD_NONE = 0, FOLD_ADD = 1, FOLD_SUB = 2, FOLD_MUL = 3, FOLD_DIV = 4, FOLD_MOD = 5;
+    static final int FOLD_DYNAMIC_MOD = 6;
+    static final long SPILLED = Long.MIN_VALUE;
+    private static final MethodHandle SPILL;
+
+    // A widened int cannot collide with SPILLED. Preserve any other result for generic addition.
+    private static long spill(Object value, Object[] scratch) {
+        if (value instanceof Integer i) return i;
+        scratch[0] = value;
+        return SPILLED;
+    }
+
     private static final MethodHandle[] INT_OPS = new MethodHandle[6], OBJ_OPS = new MethodHandle[6];
     static {
         try {
             MethodHandles.Lookup l = MethodHandles.lookup();
+            SPILL = l.findStatic(Indy.class, "spill", MethodType.methodType(long.class, Object.class, Object[].class));
             String[] n = {null, "add", "sub", "mul", "div", "mod"};
             for (int i = 1; i < 6; i++) {
                 INT_OPS[i] = l.findStatic(Indy.class, n[i] + "I", MethodType.methodType(int.class, int.class, int.class));
@@ -158,6 +176,10 @@ public final class Indy {
         h = h.asType(type.changeReturnType(r));
         if (r == int.class) h = MethodHandles.filterReturnValue(h, intFold);
         else h = MethodHandles.filterReturnValue(h.asType(h.type().changeReturnType(Object.class)), genericFold);
+        if (spill) {
+            if (r == int.class) return MethodHandles.dropArguments(h, h.type().parameterCount(), Object[].class);
+            return MethodHandles.collectArguments(SPILL, 0, h);
+        }
         return h.asType(type);
     }
 
