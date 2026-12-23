@@ -99,6 +99,12 @@ public final class Opts {
                     "a field read obj.name outside a guarded region is an invokedynamic with a chain of up to 8 "
                             + "(class, shape) layers, each a constant-index read or the constant null for a missing key, "
                             + "not the shared monomorphic FieldCache (binary_trees: n.left on node/leaf stops missing)"),
+            new Opt("regionpic", "jmp.regionpic", true,
+                    "cache up to four class/shape pairs in each guarded region"),
+            new Opt("regionretry", "jmp.regionretry", true,
+                    "admit new compatible shapes after a region cache fills, with bounded backoff"),
+            new Opt("doubleentry", "jmp.doubleentry", true,
+                    "pass proven double arguments to the specialized function body without boxing"),
             new Opt("intentry", "jmp.intentry", true,
                     "a function whose dyn parameters the code treats as ints gets a second static body bodyI(int...) "
                             + "with those parameters in int locals; int arguments call it directly (fib(n - 1)), body forwards Integers to it"),
@@ -118,7 +124,7 @@ public final class Opts {
             new Opt("bindints", "jmp.bindints", true,
                     "bind the shape of all-int table literals to their layout factory"),
             new Opt("tablereuse", "jmp.tablereuse", true,
-                    "reuse private integer tables in loops when no reference can escape"),
+                    "reuse private tables with primitive fields in loops when no reference can escape"),
             new Opt("layout", "jmp.layout", true,
                     "a table literal is an instance of a class generated for its typed shape, with the slots as real fields: "
                             + "one allocation instead of three, and a field under a region guard is a getfield, not prims[i]")

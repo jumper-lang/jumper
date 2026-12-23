@@ -248,7 +248,7 @@ public final class Indy {
             if (fn.jitClass == null || !fn.jitStaticBody) return;
             try {
                 MethodHandle direct;
-                // the caller chose the entry by its argument types: body, or the int entry bodyI
+                // the caller chose the entry by its argument types: body, or the specialized entry bodyI
                 MethodType spec = fn.specDesc == null ? null : MethodType.fromMethodDescriptorString(fn.specDesc, Indy.class.getClassLoader());
                 if (spec != null && !type.equals(MethodType.fromMethodDescriptorString(Compiler.bodyDesc(fn), Indy.class.getClassLoader()))
                         && type.parameterList().equals(spec.parameterList()))
@@ -562,19 +562,19 @@ public final class Indy {
     }
 
     /**
-     * The function's int entry (Compiler.decideSpec) when this site passes a statically int argument
-     * at every int-entry position (site parameters from index `from`): no box for the argument, and
-     * for an int-returning entry none for the result until the site's own asType. Null otherwise.
+     * Link the specialized entry only when every specialized parameter
+     * already has the exact primitive type at the call site.
      */
     private MethodHandle specEntry(FunctionNode fn, int from) throws ReflectiveOperationException {
-        if (fn.specInt == null || fn.specDesc == null || type.parameterCount() - from != fn.nparams) return null;
-        for (int i = 0; i < fn.nparams; i++) if (fn.specInt[i] && type.parameterType(from + i) != int.class) return null;
+        if (fn.specParams == null || fn.specDesc == null || type.parameterCount() - from != fn.nparams) return null;
         MethodType st = MethodType.fromMethodDescriptorString(fn.specDesc, Indy.class.getClassLoader());
+        for (int i = 0; i < fn.nparams; i++)
+            if (fn.specParams[i] != null && type.parameterType(from + i) != st.parameterType(i)) return null;
         MethodHandle h = MethodHandles.lookup().findStatic(fn.jitClass, "bodyI", st);
         // the other parameters: body's own conversions (argInt & co. for typed ones, none for dyn)
         MethodHandle[] f = new MethodHandle[fn.nparams];
         for (int i = 0; i < fn.nparams; i++) {
-            if (fn.specInt[i]) continue;
+            if (fn.specParams[i] != null) continue;
             f[i] = switch (fn.paramTypes[i]) {
                 case INT -> ARG_INT; case LONG -> ARG_LONG; case DOUBLE -> ARG_DOUBLE; case BOOLEAN -> ARG_BOOL; case STRING -> TO_STRING_SLOT;
                 default -> null;

@@ -3,6 +3,7 @@ package me.padej.jumper.jit;
 import me.padej.jumper.ast.Expr;
 import me.padej.jumper.ast.Exprs;
 import me.padej.jumper.ast.FunctionNode;
+import me.padej.jumper.ast.Prims;
 import me.padej.jumper.ast.Stmts;
 import me.padej.jumper.ast.VarType;
 
@@ -131,16 +132,14 @@ final class Unbox {
      *                     signature fixes it as Object), but it may become dual when the code around it says it is a number
      */
     static Unbox analyze(FunctionNode fn, java.util.function.IntPredicate inLocal, java.util.function.IntPredicate paramInLocal) {
-        return analyze(fn, inLocal, paramInLocal, s -> false);
+        return analyze(fn, inLocal, paramInLocal, s -> null);
     }
 
     /**
-     * @param intParam the slot is a `dyn` parameter the body being generated receives as an int (the
-     *                 {@code bodyI} entry): it is analysed like a `dyn` local initialized with an int, and
-     *                 the entry exists only if the analysis keeps it an int
+     * @param specialized primitive type received by bodyI at this slot, or null
      */
     static Unbox analyze(FunctionNode fn, java.util.function.IntPredicate inLocal, java.util.function.IntPredicate paramInLocal,
-                         java.util.function.IntPredicate intParam) {
+                         java.util.function.IntFunction<VarType> specialized) {
         Unbox u = new Unbox(fn.nslots);
         if (!ENABLED) return u;
 
@@ -149,8 +148,11 @@ final class Unbox {
         for (int i = 0; i < fn.nparams; i++) {
             int s = fn.paramIndex[i];
             if (s >= banned.length || fn.paramTypes[i].isPrimitive()) continue;
-            if (fn.paramTypes[i] == VarType.DYN && intParam.test(s)) {
-                u.writes.add(new Write(s, new me.padej.jumper.ast.Prims.IntLit(0, fn.line)));   // the argument
+            if (fn.paramTypes[i] == VarType.DYN && specialized.apply(s) != null) {
+                Expr seed = specialized.apply(s) == VarType.DOUBLE
+                        ? new Prims.DoubleLit(0, fn.line)
+                        : new Prims.IntLit(0, fn.line);
+                u.writes.add(new Write(s, seed));
                 continue;
             }
             banned[s] = true;
@@ -174,10 +176,13 @@ final class Unbox {
             u.chooseDual(banned);
             for (int i = 0; i < fn.nparams; i++) {
                 int s = fn.paramIndex[i];
-                if (fn.paramTypes[i] == VarType.DYN && s < fn.nslots && paramInLocal.test(s) && !intParam.test(s)) {
+                if (fn.paramTypes[i] == VarType.DYN && s < fn.nslots && paramInLocal.test(s) && specialized.apply(s) == null) {
                     // double only: the gain is the guarded region (`b.x += dt * b.vx` in primitives); an int
                     // parameter gains nothing over Ops' own Integer fast path and pays the classification
                     // and the split control flow around every use (call_static_1arg 29 -> 53 ms, fib_rec 77 -> 98)
+                    // The prologue caches the incoming value only. A later assignment
+                    // must not leave a stale primitive or object half behind.
+                    if (u.writes.stream().anyMatch(w -> w.slot == s)) continue;
                     VarType k = u.paramKind(s);
                     if (k == VarType.DOUBLE) { u.dualKind[s] = k; u.paramDual[s] = true; }
                 }
@@ -187,11 +192,11 @@ final class Unbox {
         return u;
     }
 
-    /** Does the code say this `dyn` parameter is an int (it meets only ints in arithmetic)? Evidence for an int entry. */
-    static boolean paramIntEvidence(FunctionNode fn, int slot) {
+    /** Arithmetic evidence only. The caller verifies the proposed type against all writes. */
+    static VarType paramEvidence(FunctionNode fn, int slot) {
         Unbox u = new Unbox(fn.nslots);
         u.body = fn.body;
-        return u.paramKind(slot) == VarType.INT;
+        return u.paramKind(slot);
     }
 
     /**
@@ -235,6 +240,8 @@ final class Unbox {
         if (node instanceof Exprs.Binary b && b.type != VarType.STRING) {
             if (isSlot(b.left, s)) paramMeet(b.right, k);
             if (isSlot(b.right, s)) paramMeet(b.left, k);
+        } else if (node instanceof Prims.DoubleBin b && (isSlot(b.l, s) || isSlot(b.r, s))) {
+            k[0] = VarType.DOUBLE;
         } else if (node instanceof Exprs.CompoundAssign ca && ca.type != VarType.STRING) {
             if (isSlot(ca.value, s)) paramMeet(ca.target, k);
         }

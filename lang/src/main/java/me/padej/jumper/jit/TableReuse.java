@@ -8,7 +8,7 @@ import me.padej.jumper.ast.VarType;
 import me.padej.jumper.runtime.Builtins;
 
 /**
- * Ownership proof for an integer table literal in a loop. A reference may live
+ * Ownership proof for a primitive-only table literal in a loop. A reference may live
  * in one private array element and an optional local. Every other use must read
  * an existing primitive field. In particular, even copying a reference to a
  * second local or comparing object identities disqualifies the site.

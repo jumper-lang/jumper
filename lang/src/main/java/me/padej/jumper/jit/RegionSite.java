@@ -12,7 +12,7 @@ import java.lang.invoke.MutableCallSite;
 
 /**
  * One guarded region's view of one table receiver: which fields it touches and in what
- * representation, and the shape the region is currently linked against.
+ * representation, and the shapes the region is currently linked against.
  *
  * <p>The predecessor ({@code TableSite.idxFor}) returned the field indices as an {@code int[]} and the
  * generated code read {@code prims[idx[i]]}: two array loads with bounds checks per field, and
@@ -23,22 +23,17 @@ import java.lang.invoke.MutableCallSite;
  * {@link MutableCallSite} target and registers a dependency on it, so relinking is safe and free
  * on the hot path.
  *
- * <p>Protocol. The guard site {@code (Object)Z} starts on {@link #miss}: it resolves the receiver's
- * shape (all keys present, every slot in the expected representation), links the guard to
- * {@code shape == S} and the access sites to S's indices, and answers true. A later miss re-resolves
- * for the new shape - the region is monomorphic - and after {@link #GIVE_UP} misses the site goes
- * dead: the guard answers false forever and the region runs its generic copy.
- *
- * <p>Every access keeps its own {@code shape == S} test in front of the field load; C2 folds it
- * into the guard's test of the same object (no store in between touches {@code shape}), so it costs
- * nothing, and it turns the one thing that could go wrong - another thread relinking the region
- * between the guard and the access - into an exception instead of a read from a wrong slot.
+ * <p>The guard and each lazy access use the same bounded list of class/shape
+ * pairs. Every access checks its own receiver before using the slot index.
+ * Failed probes keep existing hits live. On overflow we sample new shapes
+ * with backoff so changing workloads can recover without constant relinking.
  */
 public final class RegionSite {
-    /** How many misses before the site is declared hopeless. */
-    private static final int GIVE_UP = 8;
+    private static final int LIMIT = me.padej.jumper.runtime.Opts.on("regionpic") ? 4 : 1;
+    private static final boolean RETRY = me.padej.jumper.runtime.Opts.on("regionretry");
+    private static final int MAX_BACKOFF = 4096;
 
-    private static final MethodHandle MISS, IS, TRUE, FALSE, DEOPT;
+    private static final MethodHandle MISS, IS, TRUE, DEOPT;
     private static final MethodHandle GET_I, GET_L, GET_D, GET_Z, SET_I, SET_L, SET_D, SET_Z;
 
     static {
@@ -47,7 +42,6 @@ public final class RegionSite {
             MISS = l.findVirtual(RegionSite.class, "miss", MethodType.methodType(boolean.class, Object.class));
             IS = l.findStatic(RegionSite.class, "is", MethodType.methodType(boolean.class, Class.class, Shape.class, Object.class));
             TRUE = MethodHandles.dropArguments(MethodHandles.constant(boolean.class, true), 0, Object.class);
-            FALSE = MethodHandles.dropArguments(MethodHandles.constant(boolean.class, false), 0, Object.class);
             DEOPT = l.findStatic(RegionSite.class, "deopt", MethodType.methodType(void.class));
             GET_I = l.findStatic(RegionSite.class, "getI", MethodType.methodType(int.class, int.class, Object.class));
             GET_L = l.findStatic(RegionSite.class, "getL", MethodType.methodType(long.class, int.class, Object.class));
@@ -65,13 +59,11 @@ public final class RegionSite {
     private final String[] keys;
     /** Expected slot representation of every key; the compiler guesses it from the code around the access. */
     private final VarType[] kinds;
-    /** Shape the region is linked against; Shape.NONE = not determined yet (or dead). */
-    private Shape shape = Shape.NONE;
-    /** Class of the receivers the region is linked against: Plain (slots in arrays) or a layout class (slots as fields). */
-    private Class<?> cls;
-    private int[] idx;
-    private int misses;
-    private boolean dead;
+    private record Entry(Class<?> cls, Shape shape, int[] indices, MethodHandle test) {}
+    private final Entry[] entries = new Entry[LIMIT];
+    private int count, victim, skip;
+    private int backoff = 32;
+    private Shape rejected;
 
     private final MutableCallSite guard = new MutableCallSite(MethodType.methodType(boolean.class, Object.class));
     /** Access sites by field number, created when the generated code first reaches them. */
@@ -122,19 +114,22 @@ public final class RegionSite {
      * way, never a method handle composed from two, so both paths inline the same way.
      */
     private MethodHandle target(int field, boolean set, MethodType type) {
-        if (shape == Shape.NONE) return deoptOf(type);
-        int i = idx[field];
-        VarType k = kinds[field];
-        MethodHandle body;
-        try {
-            body = cls == JTable.Plain.class ? MethodHandles.insertArguments(set ? plainSetter(k) : plainGetter(k), 0, i)
-                    : set ? LayoutGen.setter(cls, i) : LayoutGen.getter(cls, i);
-        } catch (ReflectiveOperationException e) {
-            throw new IllegalStateException(e);
+        MethodHandle chain = deoptOf(type);
+        for (int n = count - 1; n >= 0; n--) {
+            Entry entry = entries[n];
+            int i = entry.indices[field];
+            VarType k = kinds[field];
+            MethodHandle body;
+            try {
+                body = entry.cls == JTable.Plain.class
+                        ? MethodHandles.insertArguments(set ? plainSetter(k) : plainGetter(k), 0, i)
+                        : set ? LayoutGen.setter(entry.cls, i) : LayoutGen.getter(entry.cls, i);
+            } catch (ReflectiveOperationException e) {
+                throw new IllegalStateException(e);
+            }
+            chain = MethodHandles.guardWithTest(entry.test, body.asType(type), chain);
         }
-        MethodHandle test = MethodHandles.insertArguments(IS, 0, cls, shape);
-        if (set) test = MethodHandles.dropArguments(test, 1, type.parameterType(1));
-        return MethodHandles.guardWithTest(test, body.asType(type), deoptOf(type));
+        return chain;
     }
 
     private static MethodHandle plainGetter(VarType k) {
@@ -156,47 +151,53 @@ public final class RegionSite {
 
     // ---------- linking ----------
 
-    /** The guard's shape test failed (or nothing is linked yet): try to link the region against this receiver. */
     boolean miss(Object o) {
+        // The countdown is advisory. All changes to the linked entries are synchronized.
+        if (skip > 0) { skip--; return false; }
+        if (!(o instanceof JTable.Plain || o instanceof JTable.Fixed)) return false;
+        Shape shape = ((JTable) o).shape;
+        if (shape == null || shape == rejected || shape.sealed() || shape.store != null) return false;
         synchronized (this) {
-            if (Jit.DEBUG) System.err.println("[region] miss " + java.util.Arrays.toString(keys) + " on "
-                    + (o == null ? "null" : o.getClass().getSimpleName() + " " + (o instanceof JTable t ? t.shape : "")) + " (miss " + (misses + 1) + ")");
-            if (dead) return false;
-            // Every miss counts; after GIVE_UP the site goes silent forever.
-            if (++misses > GIVE_UP) {
-                dead = true;
-                shape = Shape.NONE;
-                idx = null;
-                relink();
-                return false;
-            }
-            // a Plain (slots in arrays) or a layout class (slots as fields); class instances have their own path
-            if (!(o instanceof JTable.Plain || o instanceof JTable.Fixed)) return false;
-            JTable t = (JTable) o;
-            Shape s = t.shape;
-            // A dictionary (shape == null) and a sealed class instance do not belong here:
-            // the first has no shape at all, the second has its own path - ThisField.
-            if (s == null || s.sealed() || s.store != null) return false;
-            int[] a = new int[keys.length];
+            for (int i = 0; i < count; i++)
+                if (is(entries[i].cls, entries[i].shape, o)) return true;
+            if (count == LIMIT && !RETRY) return false;
+            int[] indices = null;
             for (int i = 0; i < keys.length; i++) {
-                int k = s.indexOf(keys[i]);
-                if (k < 0 || s.typeAt(k) != kinds[i]) return false;
-                a[i] = k;
+                int k = shape.indexOf(keys[i]);
+                if (k < 0 || shape.typeAt(k) != kinds[i]) {
+                    // A mismatch is specific to this immutable shape. Do not
+                    // suppress the next receiver, which may be compatible.
+                    rejected = shape;
+                    return false;
+                }
+                if (indices == null) indices = new int[keys.length];
+                indices[i] = k;
             }
-            shape = s;
-            cls = o.getClass();
-            idx = a;
+            int slot;
+            if (count < LIMIT) slot = count++;
+            else {
+                slot = victim;
+                victim = (victim + 1) % LIMIT;
+                skip = backoff;
+                backoff = Math.min(backoff * 2, MAX_BACKOFF);
+            }
+            entries[slot] = new Entry(o.getClass(), shape, indices,
+                    MethodHandles.insertArguments(IS, 0, o.getClass(), shape));
+            if (Jit.DEBUG) System.err.println("[region] linked " + shape + " in slot " + slot);
             relink();
             return true;
         }
     }
 
     private void relink() {
-        guard.setTarget(dead ? FALSE : MethodHandles.guardWithTest(MethodHandles.insertArguments(IS, 0, cls, shape), TRUE, MISS.bindTo(this)));
         for (int f = 0; f < keys.length; f++) {
             if (gets[f] != null) gets[f].setTarget(target(f, false, gets[f].type()));
             if (sets[f] != null) sets[f].setTarget(target(f, true, sets[f].type()));
         }
+        MethodHandle chain = MISS.bindTo(this);
+        for (int n = count - 1; n >= 0; n--)
+            chain = MethodHandles.guardWithTest(entries[n].test, TRUE, chain);
+        guard.setTarget(chain);
     }
 
     // ---------- the pieces the handles are built from ----------

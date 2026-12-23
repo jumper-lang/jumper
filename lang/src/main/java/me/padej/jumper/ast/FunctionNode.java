@@ -46,13 +46,14 @@ public final class FunctionNode {
      * Set by the compiler before generation, read by callers.
      */
     public volatile boolean jitStaticBody;
-    /**
-     * Int entry point (jit/Compiler.decideSpec): which `dyn` parameters the static method {@code bodyI}
-     * takes as {@code int}, or null when there is none. Decided before the body is generated, so that
-     * self-calls in both bodies can already target it.
-     */
+    /** Compatibility view of the int positions of bodyI. Null if none are specialized as int. */
     public boolean[] specInt;
-    /** Return type of {@code bodyI}: INT when every return is provably an int under the int parameters, else as {@link #returnType}. */
+    /**
+     * Specialized dynamic parameters of bodyI, null at ordinary positions.
+     * Decided before generation so recursive calls can use the same descriptor.
+     */
+    public VarType[] specParams;
+    /** Return type of {@code bodyI}: INT when every return is provably an int under the specialized parameters, else as {@link #returnType}. */
     public VarType specReturn;
     /** Descriptor of {@code bodyI}. */
     public String specDesc;

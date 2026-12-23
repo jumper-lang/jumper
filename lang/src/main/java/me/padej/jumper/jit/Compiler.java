@@ -32,6 +32,7 @@ public final class Compiler {
     private static final boolean CELLSITE = me.padej.jumper.runtime.Opts.on("cellsite");
     private static final boolean DUAL_ACC = me.padej.jumper.runtime.Opts.on("dualacc");
     private static final boolean GETSITE = me.padej.jumper.runtime.Opts.on("getsite");
+    private static final boolean DOUBLE_ENTRY = me.padej.jumper.runtime.Opts.on("doubleentry");
     private static final boolean INT_ENTRY = me.padej.jumper.runtime.Opts.on("intentry");
     private static final boolean RAW_ARRAY = me.padej.jumper.runtime.Opts.on("rawarray");
     private static final boolean LITSITE = me.padej.jumper.runtime.Opts.on("litsite");
@@ -120,39 +121,35 @@ public final class Compiler {
         this.staticBody = !needsFrame && !Captures.usesOuter(fn, this::directCall);
         this.selfDirect = this.staticBody;
         fn.jitStaticBody = this.staticBody;
-        if (INT_ENTRY && staticBody && Unbox.ENABLED && fn.specInt == null) decideSpec();
+        if ((INT_ENTRY || DOUBLE_ENTRY) && staticBody && Unbox.ENABLED && fn.specParams == null) decideSpec();
     }
 
     /**
-     * The int entry point {@code bodyI}: a second static body in the same class in which the `dyn`
-     * parameters the code treats as ints (they meet only ints in arithmetic - {@code fib(n)}: `n < 2`,
-     * `n - 1`) arrive as {@code int} and live in int locals, exactly like a `dyn` local initialized with
-     * an int that {@link Unbox} proves stays one. A caller whose argument is statically an int calls it
-     * directly - {@code fib(n - 1)} inside {@code bodyI} is, so the recursion never leaves it - and the
-     * ordinary {@code body} forwards to it when the arguments turn out to be Integers.
-     *
-     * <p>Semantics do not change: a `dyn` slot that only ever holds ints already behaves like an int
-     * (dynamic int arithmetic wraps like Java's), and a parameter the analysis cannot keep an int gets
-     * no entry. The return value stays boxed unless every return is an int under that proof - the
-     * result of a call cannot be assumed: the callee behind a top-level name may be replaced.
+     * Generate at most one additional body, including for mixed int/double
+     * signatures. Exact argument guards keep all other inputs on the ordinary
+     * path. Discard candidates whose types do not survive analysis of writes.
      */
     private void decideSpec() {
-        boolean[] cand = new boolean[fn.nparams];
+        VarType[] cand = new VarType[fn.nparams];
         boolean any = false;
         for (int i = 0; i < fn.nparams; i++) {
-            int slot = fn.paramIndex[i];
-            if (fn.paramTypes[i] == VarType.DYN && slot < fn.nslots && Unbox.paramIntEvidence(fn, slot)) { cand[i] = true; any = true; }
+            if (fn.paramTypes[i] != VarType.DYN) continue;
+            VarType kind = Unbox.paramEvidence(fn, fn.paramIndex[i]);
+            if ((kind == VarType.INT && INT_ENTRY) || (kind == VarType.DOUBLE && DOUBLE_ENTRY)) {
+                cand[i] = kind;
+                any = true;
+            }
         }
         if (!any) return;
         Unbox u;
         while (true) {
-            final boolean[] cs = cand.clone();
-            u = Unbox.analyze(fn, s -> !isObjParam(s) || specSlot(cs, s), s -> false, s -> specSlot(cs, s));
+            final VarType[] cs = cand.clone();
+            u = Unbox.analyze(fn, s -> !isObjParam(s) || specSlot(cs, s) != null, s -> false, s -> specSlot(cs, s));
             boolean dropped = false;
             any = false;
             for (int i = 0; i < fn.nparams; i++) {
-                if (!cand[i]) continue;
-                if (u.slotType(fn.paramIndex[i]) != VarType.INT) { cand[i] = false; dropped = true; }
+                if (cand[i] == null) continue;
+                if (u.slotType(fn.paramIndex[i]) != cand[i]) { cand[i] = null; dropped = true; }
                 else any = true;
             }
             if (!any) return;
@@ -161,10 +158,15 @@ public final class Compiler {
         VarType rk = fn.returnType == VarType.DYN ? u.returnKind(fn) : null;
         fn.specReturn = rk != null ? rk : fn.returnType;
         StringBuilder sb = new StringBuilder("(");
-        for (int i = 0; i < fn.nparams; i++) sb.append(cand[i] ? "I" : desc(fn.paramTypes[i]));
+        for (int i = 0; i < fn.nparams; i++) sb.append(desc(cand[i] != null ? cand[i] : fn.paramTypes[i]));
         fn.specDesc = sb.append(')').append(desc(fn.specReturn)).toString();
-        fn.specInt = cand;
-        if (Jit.DEBUG) System.err.println("[jit] " + fn.name + " gets an int entry bodyI" + fn.specDesc);
+        fn.specParams = cand;
+        for (int i = 0; i < cand.length; i++) {
+            if (cand[i] != VarType.INT) continue;
+            if (fn.specInt == null) fn.specInt = new boolean[cand.length];
+            fn.specInt[i] = true;
+        }
+        if (Jit.DEBUG) System.err.println("[jit] " + fn.name + " gets a specialized entry bodyI" + fn.specDesc);
     }
 
     private boolean isObjParam(int slot) {
@@ -172,10 +174,10 @@ public final class Compiler {
         return false;
     }
 
-    private boolean specSlot(boolean[] spec, int slot) {
-        if (spec == null) return false;
-        for (int i = 0; i < fn.nparams; i++) if (spec[i] && fn.paramIndex[i] == slot) return true;
-        return false;
+    private VarType specSlot(VarType[] spec, int slot) {
+        if (spec != null) for (int i = 0; i < fn.nparams; i++)
+            if (spec[i] != null && fn.paramIndex[i] == slot) return spec[i];
+        return null;
     }
 
     /** AST traversal before generation: compile the functions that will be called directly. */
@@ -215,7 +217,7 @@ public final class Compiler {
         cb.addField(0x0009, "K", "[" + OBJ_D);   // public static Object[] K - function constants
         genConstructor();
         // bodyI first: if it cannot be generated, body must not forward to it (see genSpecForwarder)
-        if (fn.specInt != null) {
+        if (fn.specParams != null) {
             try {
                 genBody(true);
             } catch (RuntimeException e) {
@@ -304,13 +306,13 @@ public final class Compiler {
         inSpec = spec;
         foldScratch = -1;
         curReturn = spec ? fn.specReturn : fn.returnType;
-        boolean[] sp = spec ? fn.specInt : null;
+        VarType[] sp = spec ? fn.specParams : null;
         freeInt.clear(); freeLong.clear(); freeDouble.clear(); freeObj.clear();
         frameLocal = -1;
         litKinds = null;   // computed from this body's unbox analysis
         List<String> params = new ArrayList<>();
         if (!staticBody) params.add(className);   // for a static body slot 0 is already the first parameter
-        for (int i = 0; i < fn.nparams; i++) params.add(sp != null && sp[i] ? "I" : jvmType(fn.paramTypes[i]));
+        for (int i = 0; i < fn.nparams; i++) params.add(jvmType(sp != null && sp[i] != null ? sp[i] : fn.paramTypes[i]));
         c = new Code(cb.cp, params);
 
         // variable allocation
@@ -323,17 +325,18 @@ public final class Compiler {
             VarType t = fn.paramTypes[i];
             int idx = fn.paramIndex[i];
             if (t.isPrimitive()) primLocal[idx] = jvm; else slotLocal[idx] = jvm;
+            if (sp != null && sp[i] != null) t = sp[i];
             jvm += (t == VarType.LONG || t == VarType.DOUBLE) ? 2 : 1;
         }
         if (needsFrame) frameLocal = c.declareLocal(FRAME);
         // Unboxing of DYN slots: the analysis sees only those that live in a JVM local.
         unbox = Unbox.analyze(fn, s -> !(needsFrame && (caps.slots.get(s) || fn.forceFrame))
-                && (slotLocal[s] == -2 || specSlot(sp, s)),
-                s -> !(needsFrame && (caps.slots.get(s) || fn.forceFrame)) && slotLocal[s] >= 0 && !specSlot(sp, s),
+                && (slotLocal[s] == -2 || specSlot(sp, s) != null),
+                s -> !(needsFrame && (caps.slots.get(s) || fn.forceFrame)) && slotLocal[s] >= 0 && specSlot(sp, s) == null,
                 s -> specSlot(sp, s));
         if (sp != null) {
             for (int i = 0; i < fn.nparams; i++)
-                if (sp[i] && unbox.slotType(fn.paramIndex[i]) != VarType.INT) throw new Unsupported("int entry: parameter " + i + " is not an int");
+                if (sp[i] != null && unbox.slotType(fn.paramIndex[i]) != sp[i]) throw new Unsupported("unstable parameter " + i);
         }
         for (int s = 0; s < fn.nslots; s++) {
             if (needsFrame && (caps.slots.get(s) || fn.forceFrame)) slotLocal[s] = -1;
@@ -401,8 +404,8 @@ public final class Compiler {
             }
         }
 
-        // the ordinary body of a function with an int entry: Integer arguments go there
-        if (!spec && fn.specInt != null && !specFailed) specDispatch();
+        // Forward matching boxed arguments from the ordinary entry.
+        if (!spec && fn.specParams != null && !specFailed) specDispatch();
 
         // dual parameters: classify the incoming Object once (Unbox.paramKind)
         for (int i = 0; i < fn.nparams; i++) {
@@ -422,26 +425,25 @@ public final class Compiler {
         curReturn = fn.returnType;
     }
 
-    /** Current body: the int entry (bodyI) or the ordinary one; and the type the current body returns. */
+    /** Current body: the specialized entry (bodyI) or the ordinary one; and the type the current body returns. */
     private boolean inSpec, specFailed;
     private VarType curReturn;
 
-    /** Prologue of body: if every int-entry parameter holds an Integer, the call is bodyI's. */
+    /** Prologue of body: forward exact wrapper matches to bodyI. */
     private void specDispatch() {
         Label normal = c.label();
         for (int i = 0; i < fn.nparams; i++) {
-            if (!fn.specInt[i]) continue;
+            if (fn.specParams[i] == null) continue;
             c.aload(slotLocal[fn.paramIndex[i]]);
-            c.instanceOf("java/lang/Integer");
+            c.instanceOf(fn.specParams[i] == VarType.INT ? "java/lang/Integer" : "java/lang/Double");
             c.ifeq(normal);
         }
         int j = 0;
         for (int i = 0; i < fn.nparams; i++) {
             VarType t = fn.paramTypes[i];
-            if (fn.specInt[i]) {
+            if (fn.specParams[i] != null) {
                 c.aload(j);
-                c.checkcast("java/lang/Integer");
-                c.invokevirtual("java/lang/Integer", "intValue", "()I");
+                unboxExact(fn.specParams[i]);
             } else c.load(j);
             j += (t == VarType.LONG || t == VarType.DOUBLE) ? 2 : 1;
         }
@@ -451,21 +453,24 @@ public final class Compiler {
         c.mark(normal);
     }
 
-    /** bodyI that only boxes its int parameters and calls body: used when bodyI itself could not be generated. */
+    /** bodyI that only boxes its specialized parameters and calls body: used when bodyI itself could not be generated. */
     private void genSpecForwarder() {
         List<String> params = new ArrayList<>();
-        for (int i = 0; i < fn.nparams; i++) params.add(fn.specInt[i] ? "I" : jvmType(fn.paramTypes[i]));
+        for (int i = 0; i < fn.nparams; i++) params.add(jvmType(fn.specParams[i] != null ? fn.specParams[i] : fn.paramTypes[i]));
         Code k = new Code(cb.cp, params);
         int j = 0;
         for (int i = 0; i < fn.nparams; i++) {
             VarType t = fn.paramTypes[i];
-            if (fn.specInt[i]) { k.iload(j); k.invokestatic(OPS, "box", "(I)" + OBJ_D); }
-            else k.load(j);
+            k.load(j);
+            if (fn.specParams[i] != null) {
+                t = fn.specParams[i];
+                box(k, t);
+            }
             j += (t == VarType.LONG || t == VarType.DOUBLE) ? 2 : 1;
         }
         // body has no dispatch to bodyI when bodyI failed (specFailed), so this does not loop
         k.invokestatic(className, "body", bodyDesc(fn));
-        if (fn.specReturn == VarType.INT) k.invokestatic(OPS, "unboxInt", "(" + OBJ_D + ")I");
+        if (fn.returnType == VarType.DYN && fn.specReturn == VarType.INT) k.invokestatic(OPS, "unboxInt", "(" + OBJ_D + ")I");
         ret(k, fn.specReturn);
         cb.addMethod(0x0009, "bodyI", fn.specDesc, k.finish());
     }
@@ -612,10 +617,12 @@ public final class Compiler {
         if (plan == null || !plan.literal.hasShape() || !staticLiteral(plan.literal)
                 || st(plan.key) != VarType.INT || slotLocal[plan.array] < 0) return 0;
         Expr[] fields = plan.literal.values;
-        for (Expr field : fields) if (st(field) != VarType.INT) return 0;
-        if (!plan.privateTo(fn)) return 0;
         VarType[] reps = new VarType[fields.length];
-        java.util.Arrays.fill(reps, VarType.INT);
+        for (int n = 0; n < fields.length; n++) {
+            reps[n] = st(fields[n]);
+            if (!reps[n].isPrimitive()) return 0;
+        }
+        if (!plan.privateTo(fn)) return 0;
         var shape = plan.literal.shape().withReps(reps);
         LayoutGen.Layout layout = LayoutGen.of(shape);
         if (layout == null) return 0;
@@ -627,9 +634,9 @@ public final class Compiler {
         if (plan.local < 0) { expr(plan.key, VarType.INT); c.istore(key); }
         int[] values = new int[fields.length];
         for (int n = 0; n < fields.length; n++) {
-            values[n] = temp(VarType.INT);
-            expr(fields[n], VarType.INT);
-            c.istore(values[n]);
+            values[n] = temp(reps[n]);
+            expr(fields[n], reps[n]);
+            c.store(values[n]);
         }
         int obj = plan.local < 0 ? temp(VarType.DYN) : slotLocal[plan.local];
         int array = slotLocal[plan.array];
@@ -659,14 +666,17 @@ public final class Compiler {
             c.aload(obj);
             c.checkcast(JTABLE);
             c.iconst(n);
-            c.iload(values[n]);
-            c.i2l();
+            c.load(values[n]);
+            toBits(reps[n]);
             c.invokevirtual(JTABLE, "setBits", "(IJ)V");
         }
         c.goTo(done);
         c.mark(create);
         if (!layout.boundShape) konst(shape, SHAPE);
-        for (int value : values) { c.iload(value); c.i2l(); }
+        for (int n = 0; n < values.length; n++) {
+            c.load(values[n]);
+            toBits(reps[n]);
+        }
         makeTable(layout);
         c.astore(obj);
         c.aload(array);
@@ -675,7 +685,7 @@ public final class Compiler {
         c.invokestatic(OPS, "setIndexInt", "(" + OBJ_D + "I" + OBJ_D + ")V");
         release(VarType.INT, key);
         c.mark(done);
-        for (int value : values) release(VarType.INT, value);
+        for (int n = 0; n < values.length; n++) release(reps[n], values[n]);
         if (plan.local < 0) release(VarType.DYN, obj);
         if (Jit.DEBUG) System.err.println("[jit] reuse table at line " + plan.literal.line);
         return plan.local >= 0 ? 2 : 1;
@@ -1400,7 +1410,7 @@ public final class Compiler {
      * Slot -> field -> kind, from the table literals assigned to the slot in this function: `dyn p =
      * { a: i % 1000, b: i % 7 }` says p.a and p.b are int slots, because a literal types a slot by the
      * value put there and these values are statically int. Without it such fields were guessed double,
-     * the guard missed on every table, and after eight misses the site died: object_alloc_churn/dyn ran
+     * the guard missed on every table, and object_alloc_churn/dyn ran
      * `sum += p.a + p.b` on the generic path for the whole run. A key two literals disagree about gives no evidence.
      */
     private java.util.Map<Integer, java.util.Map<String, VarType>> litKinds() {
@@ -3833,18 +3843,18 @@ public final class Compiler {
         }
     }
 
-    /** Can this call use the target's int entry: every int-entry parameter gets a statically int argument. */
+    /** Require exact static types at all specialized positions. */
     private boolean useSpec(Call call, FunctionNode target) {
-        boolean[] sp = target.specInt;
+        VarType[] sp = target.specParams;
         if (sp == null || target.specDesc == null || call.args.length != target.nparams) return false;
-        for (int i = 0; i < sp.length; i++) if (sp[i] && st(call.args[i]) != VarType.INT) return false;
+        for (int i = 0; i < sp.length; i++) if (sp[i] != null && st(call.args[i]) != sp[i]) return false;
         return true;
     }
 
-    /** Arguments for bodyI: ints for its int parameters, the rest as for body. */
+    /** Arguments for bodyI: primitives for its specialized parameters, the rest as for body. */
     private void specArgs(Call call, FunctionNode target) {
         for (int i = 0; i < call.args.length; i++) {
-            VarType pt = target.specInt[i] ? VarType.INT : target.paramTypes[i];
+            VarType pt = target.specParams[i] != null ? target.specParams[i] : target.paramTypes[i];
             arg(call.args[i], pt);
         }
     }
@@ -3897,7 +3907,7 @@ public final class Compiler {
         // and a write to the cell invalidates the switch point and moves the site to the generic path.
         boolean targetStatic = target == fn ? selfDirect : target.jitStaticBody;
         if (CELLSITE && targetStatic && call.callee instanceof GlobalGet g && g.cell != null) {
-            // the site's type says which entry it links to: bodyI when the int arguments allow it
+            // the site's type says which entry it links to: bodyI when the argument types allow it
             // (arguments only: the result keeps body's return type, because the name may be rebound to a
             // function returning anything, and the site's generic path must be able to return that)
             boolean spec = useSpec(call, target);
