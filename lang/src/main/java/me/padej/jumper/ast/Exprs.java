@@ -218,6 +218,21 @@ public final class Exprs {
 
         @Override
         public Object eval(Frame f) {
+            // Match Tier 1: evaluate the receiver and index exactly once before
+            // the RHS, even if a table initializer on the right throws.
+            if (target instanceof Index ix) {
+                Object obj = ix.obj.eval(f);
+                if (ix.key.type == VarType.INT) {
+                    int k = ix.key.evalInt(f);
+                    Object v = value.eval(f);
+                    Ops.setIndexInt(obj, k, v);
+                    return v;
+                }
+                Object key = ix.key.eval(f);
+                Object v = value.eval(f);
+                Ops.setIndex(obj, key, v);
+                return v;
+            }
             Object v = value.eval(f);
             store(target, v, f);
             return v;

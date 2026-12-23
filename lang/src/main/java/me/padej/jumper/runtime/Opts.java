@@ -115,6 +115,10 @@ public final class Opts {
             new Opt("concat", "jmp.concat", true,
                     "a chain of string + is one StringConcatFactory site (as javac does): one allocation for \"key\" + i, "
                             + "not Integer.toString plus a String.concat per step"),
+            new Opt("bindints", "jmp.bindints", true,
+                    "bind the shape of all-int table literals to their layout factory"),
+            new Opt("tablereuse", "jmp.tablereuse", true,
+                    "reuse private integer tables in loops when no reference can escape"),
             new Opt("layout", "jmp.layout", true,
                     "a table literal is an instance of a class generated for its typed shape, with the slots as real fields: "
                             + "one allocation instead of three, and a field under a region guard is a getfield, not prims[i]")

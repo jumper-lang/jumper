@@ -1,0 +1,112 @@
+// The same literal site must keep working when an earlier instance grows.
+dyn pair(int i) { return { x: i, y: i + 1 }; }
+dyn varied(x) { return { x: x, y: 1 }; }
+dyn first = pair(1);
+dyn second = pair(2);
+first.extra = 7;
+dyn third = pair(3);
+third.x = "three";
+assert(first.x == 1 && first.extra == 7 && second.extra == null);
+assert(third.x == "three" && third.y == 4);
+assert(varied(42).x == 42 && varied("ok").x == "ok");
+
+dyn privateRing() {
+    dyn ring = array(2, null);
+    int calls = 0;
+    int total = 0;
+    for (int i = 0; i < 20; i++) {
+        dyn p = { a: i, b: 2 * i };
+        ring[calls++ % 2] = p;
+        total += p.a + p.b;
+    }
+    assert(calls == 20 && total == 570);
+    assert(ring[0].a == 18 && ring[1].b == 38);
+}
+privateRing();
+
+// Direct stores evaluate the index first, append at size and do not partially
+// overwrite the old table if a later initializer fails.
+dyn directStores() {
+    dyn cells = array(0, null);
+    int n = 0;
+    for (int i = 0; i < 4; i++) {
+        try {
+            cells[n++ % 2] = { a: n, b: 12 / (3 - i) };
+        } catch (e) { assert(i == 3); }
+    }
+    assert(n == 4 && cells[0].a == 3 && cells[0].b == 12);
+    assert(cells[1].a == 2 && cells[1].b == 6);
+}
+directStores();
+
+// Each initializer sees the previous object until the whole assignment succeeds.
+dyn rotate() {
+    int tmp = 0;
+    dyn ring = array(1, null);
+    for (int i = 0; i < 3; i++) {
+        ring[0] = { x: i, y: (tmp = i == 0 ? 10 : ring[0].x + 100) };
+    }
+    assert(ring[0].x == 2 && ring[0].y == 101);
+}
+rotate();
+
+dyn snapshot() {
+    dyn ring = array(1, null);
+    dyn saved = null;
+    for (int i = 0; i < 4; i++) {
+        dyn p = { a: i };
+        ring[0] = p;
+        if (i == 0) saved = ring[0];
+    }
+    assert(saved.a == 0 && ring[0].a == 3);
+}
+snapshot();
+
+dyn escapeToJava() {
+    dyn list = new java.util.ArrayList();
+    dyn ring = array(1, null);
+    for (int i = 0; i < 4; i++) {
+        dyn p = { x: i };
+        ring[0] = p;
+        list.add(p);
+    }
+    assert(list.get(0).x == 0 && list.get(3).x == 3);
+}
+escapeToJava();
+
+dyn publishedArray() {
+    dyn ring = array(1, null);
+    dyn alias = ring;
+    dyn saved = null;
+    for (int i = 0; i < 4; i++) {
+        ring[0] = { x: i };
+        if (i == 0) saved = alias[0];
+    }
+    assert(saved.x == 0 && ring[0].x == 3);
+}
+publishedArray();
+
+dyn capturedArray() {
+    dyn ring = array(1, null);
+    dyn get = () -> ring[0];
+    dyn saved = null;
+    for (int i = 0; i < 4; i++) {
+        ring[0] = { x: i };
+        if (i == 0) saved = get();
+    }
+    assert(saved.x == 0 && get().x == 3);
+}
+capturedArray();
+
+dyn mutate() {
+    dyn ring = array(1, null);
+    for (int i = 0; i < 4; i++) {
+        dyn p = { x: i };
+        ring[0] = p;
+        assert(p.x == i);
+        p.x = "changed";
+    }
+    assert(ring[0].x == "changed");
+}
+mutate();
+println("19_table_reuse OK");

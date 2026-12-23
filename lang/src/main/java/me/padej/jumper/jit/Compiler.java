@@ -28,6 +28,7 @@ import java.util.List;
 public final class Compiler {
     /** Table-shape speculation goes together with typed slots - one switch. */
     private static final boolean SPEC = me.padej.jumper.runtime.Opts.on("tableprims");
+    private static final boolean TABLE_REUSE = me.padej.jumper.runtime.Opts.on("tablereuse");
     private static final boolean CELLSITE = me.padej.jumper.runtime.Opts.on("cellsite");
     private static final boolean DUAL_ACC = me.padej.jumper.runtime.Opts.on("dualacc");
     private static final boolean GETSITE = me.padej.jumper.runtime.Opts.on("getsite");
@@ -606,11 +607,93 @@ public final class Compiler {
 
     // ================= statements =================
 
+    private int reuseTable(Block block, int i) {
+        TableReuse plan = TableReuse.candidate(block, i);
+        if (plan == null || !plan.literal.hasShape() || !staticLiteral(plan.literal)
+                || st(plan.key) != VarType.INT || slotLocal[plan.array] < 0) return 0;
+        Expr[] fields = plan.literal.values;
+        for (Expr field : fields) if (st(field) != VarType.INT) return 0;
+        if (!plan.privateTo(fn)) return 0;
+        VarType[] reps = new VarType[fields.length];
+        java.util.Arrays.fill(reps, VarType.INT);
+        var shape = plan.literal.shape().withReps(reps);
+        LayoutGen.Layout layout = LayoutGen.of(shape);
+        if (layout == null) return 0;
+
+        // Finish evaluating the entire literal before mutating anything. A field
+        // may throw or read the element that is about to be replaced.
+        c.line(plan.literal.line);
+        int key = temp(VarType.INT);
+        if (plan.local < 0) { expr(plan.key, VarType.INT); c.istore(key); }
+        int[] values = new int[fields.length];
+        for (int n = 0; n < fields.length; n++) {
+            values[n] = temp(VarType.INT);
+            expr(fields[n], VarType.INT);
+            c.istore(values[n]);
+        }
+        int obj = plan.local < 0 ? temp(VarType.DYN) : slotLocal[plan.local];
+        int array = slotLocal[plan.array];
+        Label create = c.label(), done = c.label();
+        if (plan.local >= 0) {
+            c.line(block.stmts[i + 1].line);
+            expr(plan.key, VarType.INT);
+            c.istore(key);
+        }
+        // Out of bounds (including append) goes through the ordinary setter.
+        c.iload(key);
+        c.iflt(create);
+        c.iload(key);
+        c.aload(array);
+        c.checkcast(JARRAY);
+        c.getfield(JARRAY, "size", "I");
+        c.if_icmpge(create);
+        c.aload(array);
+        c.checkcast(JARRAY);
+        c.getfield(JARRAY, "objs", "[" + OBJ_D);
+        c.iload(key);
+        c.aaload();
+        c.astore(obj);
+        c.aload(obj);
+        c.ifnull(create);
+        for (int n = 0; n < values.length; n++) {
+            c.aload(obj);
+            c.checkcast(JTABLE);
+            c.iconst(n);
+            c.iload(values[n]);
+            c.i2l();
+            c.invokevirtual(JTABLE, "setBits", "(IJ)V");
+        }
+        c.goTo(done);
+        c.mark(create);
+        if (!layout.boundShape) konst(shape, SHAPE);
+        for (int value : values) { c.iload(value); c.i2l(); }
+        makeTable(layout);
+        c.astore(obj);
+        c.aload(array);
+        c.iload(key);
+        c.aload(obj);
+        c.invokestatic(OPS, "setIndexInt", "(" + OBJ_D + "I" + OBJ_D + ")V");
+        release(VarType.INT, key);
+        c.mark(done);
+        for (int value : values) release(VarType.INT, value);
+        if (plan.local < 0) release(VarType.DYN, obj);
+        if (Jit.DEBUG) System.err.println("[jit] reuse table at line " + plan.literal.line);
+        return plan.local >= 0 ? 2 : 1;
+    }
+
+    private void makeTable(LayoutGen.Layout layout) {
+        // The site also handles the Lean-to-Full transition after a table grows.
+        c.invokedynamic(cb.bootstrap(Jit.PKG + "LayoutGen", "bootstrapMake", REGION_GUARD_BSM,
+                cb.cp.integer(konstIndex(layout.typed))), "make", layout.makeDesc);
+    }
+
     private void stmt(Stmt s) {
         c.line(s.line);
         if (s instanceof Block b) {
             for (int i = 0; i < b.stmts.length; ) {
-                int n = region(b.stmts, i);
+                int n = TABLE_REUSE && SPEC && LayoutGen.ENABLED && !needsFrame && !loops.isEmpty()
+                        ? reuseTable(b, i) : 0;
+                if (n == 0) n = region(b.stmts, i);
                 if (n > 0) { i += n; continue; }
                 stmt(b.stmts[i++]);
             }
@@ -3608,15 +3691,12 @@ public final class Compiler {
                 if (lay != null) {
                     // the shape has a layout class: one allocation, the values straight into the fields
                     // (arguments in slot order = literal order, so side effects keep their order)
-                    konst(shape, SHAPE);
+                    if (!lay.boundShape) konst(shape, SHAPE);
                     for (int i = 0; i < n; i++) {
                         if (reps[i] != null) { expr(tl.values[i], reps[i]); toBits(reps[i]); }
                         else expr(tl.values[i], VarType.DYN);
                     }
-                    // through the layout's makeSite: it switches from the Lean class to the Full one when
-                    // a table of this layout first outgrows its fields (LayoutGen.Layout.grow)
-                    c.invokedynamic(cb.bootstrap(Jit.PKG + "LayoutGen", "bootstrapMake", REGION_GUARD_BSM,
-                            cb.cp.integer(konstIndex(shape))), "make", lay.makeDesc);
+                    makeTable(lay);
                     return VarType.DYN;
                 }
                 int pl = temp(VarType.DYN), vl = temp(VarType.DYN);

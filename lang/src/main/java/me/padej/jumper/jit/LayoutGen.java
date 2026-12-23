@@ -42,6 +42,7 @@ public final class LayoutGen {
     private LayoutGen() {}
 
     public static final boolean ENABLED = me.padej.jumper.runtime.Opts.on("layout");
+    private static final boolean BIND_INTS = me.padej.jumper.runtime.Opts.on("bindints");
 
     private static final String JTABLE = "me/padej/jumper/runtime/JTable";
     private static final String LEAN = "me/padej/jumper/runtime/JTable$Lean";
@@ -67,11 +68,12 @@ public final class LayoutGen {
         /** {@code <init>(Shape, <slot>...)} descriptor: the slots in order, bits as J, references as Object. */
         public final String ctorDesc;
         /**
-         * {@code static make(Shape, <slot>...)JTable} - what compiled literals call. A factory rather
+         * Descriptor of make, omitting Shape when it is bound at linkage. A factory rather
          * than new/dup/invokespecial in the caller: a value with a branch in it (`d: (i & 1) == 0`) would
          * leave an uninitialized object on the stack across the branch, which the stack maps do not describe.
          */
         public final String makeDesc;
+        final boolean boundShape;
         /** The current class's make: an invokedynamic in compiled literals binds to this site. */
         public final MutableCallSite makeSite;
         /** {@code (Shape, Object[])JTable} of the current class - the constructor from evaluated values, for the interpreter. */
@@ -83,8 +85,9 @@ public final class LayoutGen {
             this.cls = cls;
             this.reps = reps;
             this.ctorDesc = ctorDesc;
-            this.makeDesc = ctorDesc.substring(0, ctorDesc.length() - 1) + "L" + JTABLE + ";";
-            this.makeSite = new MutableCallSite(make);
+            this.boundShape = BIND_INTS && java.util.Arrays.stream(reps).allMatch(t -> t == VarType.INT);
+            this.makeSite = new MutableCallSite(boundShape ? make.bindTo(typed) : make);
+            this.makeDesc = makeSite.type().toMethodDescriptorString();
             this.create = create;
         }
 
@@ -103,10 +106,12 @@ public final class LayoutGen {
             full = true;
             try {
                 Class<?> c = generate(typed, reps, FULL, this);
-                MethodHandle make = Jit.LOOKUP.findStatic(c, "make", makeSite.type());
+                MethodType type = makeSite.type();
+                if (boundShape) type = type.insertParameterTypes(0, Shape.class);
+                MethodHandle make = Jit.LOOKUP.findStatic(c, "make", type);
                 create = Jit.LOOKUP.findStatic(c, "create", MethodType.methodType(JTable.class, Shape.class, Object[].class));
                 cls = c;
-                makeSite.setTarget(make);
+                makeSite.setTarget(boundShape ? make.bindTo(typed) : make);
                 if (Jit.DEBUG) System.err.println("[layout] " + typed + " grew: literals now build " + c.getName());
             } catch (Throwable t) {
                 if (Jit.DEBUG) System.err.println("[layout] " + typed + ": no Full class: " + t);

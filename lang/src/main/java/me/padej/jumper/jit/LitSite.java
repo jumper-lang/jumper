@@ -189,7 +189,7 @@ public final class LitSite {
             return MethodHandles.insertArguments(PLAIN, 0, typed).asCollector(Object[].class, n);
         }
         MethodHandle make = lay.makeSite.dynamicInvoker();
-        make = MethodHandles.insertArguments(make, 0, typed);
+        if (!lay.boundShape) make = MethodHandles.insertArguments(make, 0, typed);
         // each slot: bits of the box for a primitive rep of the layout, the value itself for a reference
         MethodHandle[] filters = new MethodHandle[n];
         for (int i = 0; i < n; i++) {
