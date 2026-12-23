@@ -276,6 +276,7 @@ final class Symbols {
     /** A parameter (of a function, a lambda, a catch) at token `p`, in scope `s`. */
     private void param(int p, Scope s) {
         Sym v = new Sym(toks.get(p).text(), Kind.PARAMETER, p, s.fn != null ? s.fn : currentFn());
+        if (p > 0 && isTypeAt(p - 1)) v.detail = toks.get(p - 1).text();
         declare(v, s, -1);
         declAt.put(p, v);
     }
@@ -403,6 +404,10 @@ final class Symbols {
     }
 
     /** A member of a class of this file, or of the classes it extends. */
+    Sym memberOf(String type, String name) {
+        return member(classNamed(type), name);
+    }
+
     private Sym member(Sym cls, String name) {
         for (int guard = 0; cls != null && guard < 32; guard++) {
             Sym m = cls.members.get(name);

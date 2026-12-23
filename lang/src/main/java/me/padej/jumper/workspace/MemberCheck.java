@@ -19,7 +19,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Warnings about Java calls that will fail when the script runs, found where the receiver's Java type is
+ * Diagnostics for Java calls that will fail when the script runs, found where the receiver's Java type is
  * known without running anything: a host global (`server`, typed by the host descriptor), an imported
  * class (`Math.max`), `new C(...)`, a string, and chains of those (`server.world().name()`) - and a local
  * variable whose every assignment has one such type: `dyn w = server.world(); w.nope()`, `Random r = ...;
@@ -30,7 +30,7 @@ import java.util.concurrent.ConcurrentHashMap;
  * <ul>
  *   <li>no method of that name - `server.nope()`;</li>
  *   <li>no overload with that many arguments - `server.log()`;</li>
- *   <li>the method exists but the access policy closes it - `Access denied` at run time.</li>
+ *   <li>the policy denies every matching overload - an `Access denied` error.</li>
  * </ul>
  */
 final class MemberCheck {
@@ -189,6 +189,7 @@ final class MemberCheck {
         String owner = Members.simple(t.cls());
         List<Method> byName = Members.named(Members.methods(t.cls(), t.statics()), mc.name);
         String msg;
+        Checker.Severity severity = Checker.Severity.WARNING;
         if (byName.isEmpty()) {
             msg = "No " + (t.statics() ? "static " : "") + "method '" + mc.name + "' in " + owner;
         } else {
@@ -196,11 +197,12 @@ final class MemberCheck {
             if (fit.isEmpty()) {
                 msg = owner + "." + mc.name + " takes " + arities(byName) + ", not " + mc.args.length;
             } else if (policy != null && Members.allowed(fit, t.cls(), policy).isEmpty()) {
+                severity = Checker.Severity.ERROR;
                 msg = "Access denied: " + t.cls().getName() + "." + mc.name + " (closed by the access policy)";
             } else return;
         }
         int[] at = namePosition(mc, ranges, source, lineStarts);
-        out.add(new Checker.Problem(at[0], at[1], msg, Checker.Severity.WARNING));
+        out.add(new Checker.Problem(at[0], at[1], msg, severity));
     }
 
     /** The static type of an expression, where it is known without running the script; null otherwise. */

@@ -182,6 +182,42 @@ class LspFeaturesTest {
     }
 
     @Test
+    void definitionUsesTheReceiverAndLexicalScope(@TempDir Path dir) throws Exception {
+        String text = """
+                class Example {
+                    static int test(int n) { return n; }
+                }
+                int tickets = 3;
+                void inner() { int tickets = 2; }
+                Example.test(tickets);
+                """;
+        try (Fixture f = fixture(dir, text)) {
+            assertEquals(f.at("test(int", 0), f.features().definition(f.at("test(tickets", 0), f.file(), noSources).offset());
+            assertEquals(f.at("tickets = 3", 0), f.features().definition(f.at("tickets);", 1), f.file(), noSources).offset());
+        }
+    }
+
+    @Test
+    void definitionOfModulePathAndInstanceMembers(@TempDir Path dir) throws Exception {
+        String text = """
+                import "points";
+                Point corner = new Point();
+                int x = corner.x;
+                corner.sum();
+                """;
+        try (Fixture f = fixture(dir, text)) {
+            String source = "class Point { int x; int sum() { return x; } }";
+            Path module = Files.writeString(f.file().resolveSibling("points.jmp"), source);
+            assertEquals(module, f.features().definition(f.at("points", 2), f.file(), noSources).file());
+            for (String name : List.of("x", "sum")) {
+                var loc = f.features().definition(f.at("corner." + name, 7), f.file(), noSources);
+                assertEquals(module, loc.file());
+                assertEquals(source.indexOf(name), loc.offset());
+            }
+        }
+    }
+
+    @Test
     void definitionOfJavaClassesAndMembersOpensTheirSource(@TempDir Path dir) throws Exception {
         String text = SCRIPT + "visits.put(1, 2);\nserver.getTitle();\nserver.title;\n";
         Path cache = dir.resolve("cache");
@@ -285,14 +321,13 @@ class LspFeaturesTest {
             assertTrue(hover.contains("int size()"), hover);
             Features.Location def = f.features().definition(f.at("w.size", 3), f.file(), new Sources(cache));
             assertTrue(Files.readString(def.file()).startsWith("size(", def.offset()), def.toString());
-            // the member warnings: on w (a hook's parameter) - not on q (onQuit takes none), not on o (not a hook)
-            List<String> warnings = f.checker().check(f.file(), text).problems().stream()
-                    .filter(p -> p.severity() == me.padej.jumper.workspace.Checker.Severity.WARNING)
-                    .map(p -> p.line() + ":" + p.col() + " " + p.message()).toList();
+            List<String> diagnostics = f.checker().check(f.file(), text).problems().stream()
+                    .filter(p -> p.severity() != Checker.Severity.NOTE)
+                    .map(p -> p.line() + ":" + p.col() + " " + p.severity() + " " + p.message()).toList();
             assertEquals(List.of(
-                    "3:7 Access denied: srv.api.World.secret (closed by the access policy)",
-                    "4:7 No method 'nope' in World",
-                    "6:6 onQuit takes 2 parameter(s), but host calls it with 0 - it implements Events.onQuit()"), warnings);
+                    "3:7 ERROR Access denied: srv.api.World.secret (closed by the access policy)",
+                    "4:7 WARNING No method 'nope' in World",
+                    "6:6 WARNING onQuit takes 2 parameter(s), but host calls it with 0 - it implements Events.onQuit()"), diagnostics);
         }
         // the function gives the parameter a value of another type: its type is known only at run time
         String reassigned = "void onJoin(dyn w) {\n    w = \"s\";\n    w.nope();\n}\n";
@@ -365,7 +400,7 @@ class LspFeaturesTest {
     }
 
     @Test
-    void callsThatWillFailAreWarnings(@TempDir Path dir) throws Exception {
+    void deniedCallsAreErrorsWhileMissingMethodsAndWrongArityAreWarnings(@TempDir Path dir) throws Exception {
         Path server = server(dir);
         Path file = server.resolve("scripts/a.jmp");
         String text = """
@@ -387,12 +422,12 @@ class LspFeaturesTest {
             assertEquals(List.of(
                     "2:8 WARNING No method 'nope' in World",
                     "3:8 WARNING World.log takes 1 argument, not 0",
-                    "4:8 WARNING Access denied: srv.api.World.secret (closed by the access policy)",
+                    "4:8 ERROR Access denied: srv.api.World.secret (closed by the access policy)",
                     "6:16 WARNING No method 'zzz' in World",
                     "8:6 WARNING No static method 'nope' in Math",
                     "9:25 WARNING No method 'zzz' in HashMap",
                     "10:19 WARNING No method 'nope' in World"), got);
-            assertEquals(0, r.errors(), "warnings do not fail a check");
+            assertEquals(1, r.errors(), "only the access denial fails the check");
         }
     }
 

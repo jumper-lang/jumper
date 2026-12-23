@@ -823,12 +823,27 @@ final class Features {
      * or member - in the class's source (the JDK's src.zip, a `-sources.jar`, or an outline of the class).
      */
     Location definition(int offset, Path file, Sources sources) throws java.io.IOException {
+        String specAtCursor = tm.moduleAt(offset);
+        if (specAtCursor != null && file != null) {
+            Path target = modulePath(file, specAtCursor);
+            return Files.isRegularFile(target) ? new Location(target, 0, 0) : null;
+        }
         int[] w = tm.wordAt(offset);
         if (w == null) return null;
         String word = tm.text.substring(w[0], w[1]);
+        Symbols.Sym local = symbolAtStart(w[0]);
+        if (local != null) {
+            Location loc = scriptLocation(file, tm, symbols(), local);
+            // A hook declaration can lead to the Java caller instead.
+            if (loc.offset() != w[0] || local.kind != Symbols.Kind.FUNCTION) return loc;
+        }
         List<TextModel.Link> chain = tm.receiverBefore(w[0]);
         if (chain == null) return null;
         if (!chain.isEmpty()) {
+            if (chain.size() == 1) {
+                Location member = scriptMember(file, chain.get(0), word);
+                if (member != null) return member;
+            }
             Type t = chainType(chain);
             if (t != null) return javaMember(t, word, tm.argCount(w[1]), sources);
             Class<?> c = qualified(chain, word);
@@ -850,13 +865,56 @@ final class Features {
         if (cls != null) return java(sources.locate(cls, null, -1));
         if (file == null) return null;
         for (String spec : tm.moduleImports()) {
-            Path m = file.toAbsolutePath().getParent().resolve(spec.endsWith(".jmp") ? spec : spec + ".jmp").normalize();
             try {
+                Path m = modulePath(file, spec);
                 TextModel mt = new TextModel(Files.readString(m));
                 List<TextModel.Decl> ds = mt.declarations(word);
                 if (!ds.isEmpty()) return new Location(m, ds.get(0).offset(), word.length());
             } catch (java.io.IOException | RuntimeException e) {
                 // an unreadable module: not there
+            }
+        }
+        return null;
+    }
+
+    private static Path modulePath(Path file, String spec) {
+        return file.toAbsolutePath().resolveSibling(spec.endsWith(".jmp") ? spec : spec + ".jmp").normalize();
+    }
+
+    private Symbols.Sym symbolAtStart(int start) {
+        // At a word boundary the cursor fallback in symbolAt can select the receiver before the dot.
+        int[] p = tm.position(start);
+        return symbols().at(p[0] + 1, p[1]);
+    }
+
+    private static Location scriptLocation(Path file, TextModel model, Symbols symbols, Symbols.Sym sym) {
+        var token = symbols.toks.get(sym.nameTok);
+        return new Location(file, model.offset(token.line() - 1, token.col() - 1), token.text().length());
+    }
+
+    private Location scriptMember(Path file, TextModel.Link receiver, String name) {
+        String type = receiver.name();
+        if (type.startsWith("new ")) type = type.substring(4);
+        else if (receiver.call()) return null;
+        else {
+            Symbols.Sym root = symbolAtStart(tm.chainStart);
+            if (root != null && root.kind != Symbols.Kind.CLASS) {
+                type = "dyn".equals(root.detail) ? tm.newTypeOf(root.name) : root.detail;
+                if (type == null) return null;
+            }
+        }
+        Symbols.Sym member = symbols().memberOf(type, name);
+        if (member != null) return scriptLocation(file, tm, symbols(), member);
+        if (file == null) return null;
+        for (String spec : tm.moduleImports()) {
+            try {
+                Path path = modulePath(file, spec);
+                TextModel model = new TextModel(Files.readString(path));
+                Symbols imported = new Symbols(model.text);
+                member = imported.memberOf(type, name);
+                if (member != null) return scriptLocation(path, model, imported, member);
+            } catch (java.io.IOException | java.nio.file.InvalidPathException ignored) {
+                // Keep navigation available when another import is missing.
             }
         }
         return null;

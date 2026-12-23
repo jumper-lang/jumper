@@ -324,6 +324,20 @@ class LspServerTest {
     }
 
     @Test
+    void deniedMethodIsAnErrorOnTheMethodName(@TempDir Path dir) throws Exception {
+        Files.writeString(dir.resolve("access.jma"), "Policy.allowClass(\"java.util.ArrayList\").denyMethod(\"clear\");\n");
+        String uri = dir.resolve("queue.jmp").toUri().toString();
+        try (Client c = new Client()) {
+            c.send(obj("jsonrpc", "2.0", "id", 1, "method", "initialize", "params", obj()));
+            c.next();
+            c.send(notification("textDocument/didOpen", obj("textDocument", obj("uri", uri, "languageId", "jumper", "version", 1,
+                    "text", "import java.util.ArrayList;\ndyn queue = new ArrayList();\nqueue.clear();\n"))));
+            assertEquals(List.of("2:6-2:11 1 Access denied: java.util.ArrayList.clear (closed by the access policy)"),
+                    c.diagnostics(uri));
+        }
+    }
+
+    @Test
     void aSavedPolicyAppliesToOpenScripts(@TempDir Path dir) throws Exception {
         Path server = dir.resolve("server");
         Files.createDirectories(server.resolve("scripts"));

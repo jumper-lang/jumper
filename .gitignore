@@ -29,6 +29,7 @@ bin/
 /lsp/
 /ship.txt
 /jj.cmd
+/jmp-test/
 node_modules/
 
 # --- OS ---

@@ -165,6 +165,12 @@ final class TextModel {
         return out;
     }
 
+    String moduleAt(int offset) {
+        Matcher m = MODULE_IMPORT.matcher(text);
+        while (m.find()) if (offset >= m.start(1) && offset <= m.end(1)) return m.group(1);
+        return null;
+    }
+
     /**
      * The expressions assigned to `name`, in text order: `dyn w = <expr>;`, `w = <expr>;` (not `a.w =`, not
      * `==`). Each up to the `;`, the end of the line or the bracket that closes around it.
